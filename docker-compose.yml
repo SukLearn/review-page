@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-reviews}
+      POSTGRES_USER: ${POSTGRES_USER:-reviews}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      TZ: ${APP_TIMEZONE:-Asia/Tbilisi}
+    volumes:
+      - review-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-reviews} -d ${POSTGRES_DB:-reviews}"]
+      interval: 5s
+      retries: 20
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-reviews}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-reviews}
+      UPLOAD_DIR: /app/uploads
+      BACKEND_PORT: 4000
+      TZ: ${APP_TIMEZONE:-Asia/Tbilisi}
+    volumes:
+      - review-uploads:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-4000}:4000"
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+volumes:
+  review-db-data:
+  review-uploads:
