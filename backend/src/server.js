@@ -1,4 +1,5 @@
-import "dotenv/config";
+import path from "node:path";
+import { config } from "./config.js";
 import express from "express";
 import session from "express-session";
 import connectPgSimple from "connect-pg-simple";
@@ -14,7 +15,15 @@ import {
   requireAuth,
   requireSameOrigin,
 } from "./middleware.js";
-import { assert, cleanText, httpError, slugify, uuid } from "./utils.js";
+import { securityEvent } from "./security-log.js";
+import {
+  assert,
+  cleanText,
+  httpError,
+  safeFileName,
+  slugify,
+  uuid,
+} from "./utils.js";
 import {
   listCategories,
   createCategory,
@@ -43,18 +52,32 @@ import {
   changePassword,
 } from "./services/settings.js";
 const app = express();
-app.set("trust proxy", 1);
+app.set("trust proxy", config.trustProxy);
 app.disable("x-powered-by");
-if (
-  process.env.NODE_ENV === "production" &&
-  (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32)
-)
+// Flat query strings only (Node's querystring): no nested objects such as
+// `?filter[__proto__][x]=1`, which removes a whole class of parameter-tampering tricks.
+app.set("query parser", "simple");
+if (config.isProduction && config.sessionSecret.length < 32)
   throw new Error(
     "SESSION_SECRET must be at least 32 characters in production.",
   );
+// bcrypt hash of a random throw-away string. Comparing against it when the e-mail is
+// unknown makes failed logins take the same time whether or not the account exists.
+const TIMING_DUMMY_HASH =
+  "$2a$12$NTk0A7MbkdQGlZBPbDUJGuWuWXYG1ktYizQUe/uOdecVtCqnlGGSS";
 app.use(
   helmet({
-    contentSecurityPolicy: false,
+    // The API only ever returns JSON and images, never HTML: forbid everything. (The SPA's
+    // own CSP is set by Nginx in frontend/security-headers.conf.)
+    contentSecurityPolicy: {
+      useDefaults: false,
+      directives: {
+        defaultSrc: ["'none'"],
+        frameAncestors: ["'none'"],
+        baseUri: ["'none'"],
+        formAction: ["'none'"],
+      },
+    },
     crossOriginResourcePolicy: { policy: "same-origin" },
   }),
 );
@@ -63,7 +86,7 @@ const PgStore = connectPgSimple(session);
 app.use(
   session({
     store: new PgStore({ pool, createTableIfMissing: true }),
-    secret: process.env.SESSION_SECRET || "development-only-secret-change-me",
+    secret: config.sessionSecret || "development-only-secret-change-me",
     resave: false,
     saveUninitialized: false,
     cookie: {
@@ -74,10 +97,49 @@ app.use(
     },
   }),
 );
-app.use(
-  "/uploads",
-  express.static(uploadRoot(), { immutable: true, maxAge: "7d", index: false }),
+// Uploaded images. Only the exact `<review-uuid>/<image-uuid>[-thumb].webp` shape is served,
+// so "..", encoded slashes and dotfiles never reach the file system (a plain static mount
+// would normalise `<published-id>/../<draft-id>/…` and bypass the check below). Images of
+// drafts and archived reviews are visible to the signed-in administrator only, and are
+// never stored by shared caches.
+const UPLOAD_FILE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(-thumb)?\.webp$/;
+const uploadsRoot = path.join(uploadRoot(), "reviews");
+app.get(
+  "/uploads/reviews/:reviewId/:file",
+  asyncRoute(async (req, res) => {
+    const { reviewId, file } = req.params;
+    if (!uuid(reviewId) || !UPLOAD_FILE.test(file))
+      return res.status(404).end();
+    const status = (
+      await pool.query("SELECT status FROM reviews WHERE id=$1", [reviewId])
+    ).rows[0]?.status;
+    const published = status === "PUBLISHED";
+    if (!status || (!published && !req.session.userId))
+      return res.status(404).end();
+    // Even if a browser were tricked into rendering an upload as a document, it would
+    // run sandboxed with no script, plugin or network access.
+    res.set(
+      "Content-Security-Policy",
+      "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox",
+    );
+    if (!published) res.set("Cache-Control", "private, no-store");
+    res.sendFile(
+      `${reviewId}/${file}`,
+      { root: uploadsRoot, maxAge: "7d", immutable: true, dotfiles: "deny" },
+      (error) => {
+        if (error && !res.headersSent)
+          res.status(error.statusCode === 404 ? 404 : 500).end();
+      },
+    );
+  }),
 );
+app.use("/uploads", (req, res) => res.status(404).end());
+// API responses carry session-specific data: never store them in any cache.
+app.use("/api", (req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
 app.use("/api", requireSameOrigin);
 app.get(
   "/api/health",
@@ -97,33 +159,65 @@ app.get("/api/session", (req, res) =>
     email: req.session.email || null,
   }),
 );
-app.post(
-  "/api/login",
-  rateLimit({
+/** Per-IP limiter that counts only failed attempts (responses with status >= 400). */
+function failureLimiter(limit, event, message) {
+  return rateLimit({
     windowMs: 15 * 60 * 1000,
-    limit: 10,
+    limit,
     standardHeaders: "draft-7",
     legacyHeaders: false,
-  }),
+    // Successful sign-ins do not count, so the administrator never locks themselves out.
+    skipSuccessfulRequests: true,
+    handler: (req, res, next, options) => {
+      securityEvent(req, event);
+      res.status(options.statusCode).json({ error: message });
+    },
+  });
+}
+// Only log what looks like an e-mail address: a password typed into the wrong field must
+// never end up in the logs.
+const loggableEmail = (value) =>
+  /^[^\s@]{1,64}@[^\s@]{1,190}$/.test(value)
+    ? value
+    : "(not an e-mail address)";
+app.post(
+  "/api/login",
+  failureLimiter(
+    10,
+    "login_rate_limited",
+    "Too many failed sign-in attempts. Try again in 15 minutes.",
+  ),
   asyncRoute(async (req, res) => {
     const email = cleanText(req.body.email, 254).toLowerCase(),
       password = String(req.body.password || "");
     const user = (
       await pool.query("SELECT * FROM users WHERE email=$1", [email])
     ).rows[0];
-    if (!user || !(await bcrypt.compare(password, user.password_hash)))
+    const valid = await bcrypt.compare(
+      password,
+      user?.password_hash || TIMING_DUMMY_HASH,
+    );
+    if (!user || !valid) {
+      securityEvent(req, "login_failed", { email: loggableEmail(email) });
       throw httpError(401, "Invalid email or password.");
+    }
     await new Promise((resolve, reject) =>
       req.session.regenerate((e) => (e ? reject(e) : resolve())),
     );
     req.session.userId = user.id;
     req.session.email = user.email;
+    securityEvent(req, "login_success");
     res.json({ authenticated: true, email: user.email });
   }),
 );
-app.post("/api/logout", requireAuth, (req, res, next) =>
-  req.session.destroy((e) => (e ? next(e) : res.json({ ok: true }))),
-);
+app.post("/api/logout", requireAuth, (req, res, next) => {
+  securityEvent(req, "logout");
+  req.session.destroy((e) => {
+    if (e) return next(e);
+    res.clearCookie("connect.sid", { path: "/" });
+    res.json({ ok: true });
+  });
+});
 app.patch(
   "/api/admin/settings",
   requireAuth,
@@ -132,12 +226,25 @@ app.patch(
 app.patch(
   "/api/admin/password",
   requireAuth,
+  // Guessing the current password from a hijacked session is throttled like sign-in.
+  failureLimiter(
+    5,
+    "password_change_rate_limited",
+    "Too many failed attempts. Try again in 15 minutes.",
+  ),
   asyncRoute(async (req, res) => {
-    await changePassword(
-      req.session.userId,
-      req.body.currentPassword,
-      req.body.newPassword,
-    );
+    try {
+      const revoked = await changePassword(
+        req.session.userId,
+        req.body.currentPassword,
+        req.body.newPassword,
+        req.sessionID,
+      );
+      securityEvent(req, "password_changed", { otherSessionsRevoked: revoked });
+    } catch (error) {
+      securityEvent(req, "password_change_failed", { reason: error.message });
+      throw error;
+    }
     res.json({ ok: true });
   }),
 );
@@ -240,21 +347,53 @@ app.delete(
     res.status(204).end();
   }),
 );
-const maxBytes =
-  Math.min(Math.max(Number(process.env.MAX_UPLOAD_SIZE_MB) || 15, 1), 100) *
-  1024 *
-  1024;
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: maxBytes, files: 12 },
+  // Browsers send UTF-8 file names; multer's latin1 default garbled e.g. Georgian names.
+  defParamCharset: "utf8",
+  // Files only: any text field, extra part or header flood is refused early.
+  limits: {
+    fileSize: config.maxUploadBytes,
+    files: 12,
+    fields: 0,
+    parts: 12,
+    headerPairs: 20,
+  },
 });
+/** multer, with malformed multipart bodies reported as 400 instead of 500. */
+function receiveImages(req, res, next) {
+  upload.array("images", 12)(req, res, (error) => {
+    if (!error) return next();
+    securityEvent(req, "upload_rejected", {
+      reason: error.code || error.message,
+    });
+    next(
+      error instanceof multer.MulterError
+        ? error
+        : httpError(400, "The upload could not be read. Please try again."),
+    );
+  });
+}
 app.post(
   "/api/reviews/:id/images",
   requireAuth,
-  upload.array("images", 12),
-  asyncRoute(async (req, res) =>
-    res.status(201).json(await storeImages(req.params.id, req.files)),
-  ),
+  receiveImages,
+  asyncRoute(async (req, res) => {
+    try {
+      res.status(201).json(await storeImages(req.params.id, req.files));
+    } catch (error) {
+      if (error.status === 400)
+        securityEvent(req, "upload_rejected", {
+          reason: error.message,
+          files: (req.files || []).map((f) => ({
+            name: safeFileName(f.originalname),
+            type: f.mimetype,
+            size: f.size,
+          })),
+        });
+      throw error;
+    }
+  }),
 );
 app.delete(
   "/api/images/:id",
@@ -358,5 +497,22 @@ app.use("/api", (req, res) =>
   res.status(404).json({ error: "API route not found." }),
 );
 app.use(errorHandler);
-const port = Number(process.env.BACKEND_PORT) || 4000;
-app.listen(port, () => console.log(`API listening on ${port}`));
+
+const server = app.listen(config.port, () =>
+  console.log(`API listening on ${config.port}`),
+);
+process.on("unhandledRejection", (reason) =>
+  console.error("Unhandled promise rejection:", reason),
+);
+// Graceful shutdown for `docker stop` / Ctrl+C: stop accepting connections, let
+// in-flight requests finish (max 10 s), then close the database pool.
+let shuttingDown = false;
+for (const signal of ["SIGTERM", "SIGINT"])
+  process.on(signal, () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`${signal} received, shutting down`);
+    setTimeout(() => process.exit(1), 10_000).unref();
+    server.close(() => pool.end().finally(() => process.exit(0)));
+    server.closeIdleConnections?.();
+  });

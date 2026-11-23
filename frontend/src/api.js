@@ -21,28 +21,57 @@ export const params = (obj) =>
       ([, v]) => v !== "" && v !== null && v !== undefined,
     ),
   ).toString();
-export function uploadImages(id, files, onProgress) {
+function uploadOne(id, file, onBytes) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest(),
       form = new FormData();
-    files.forEach((file) => form.append("images", file));
+    form.append("images", file);
     xhr.open("POST", `/api/reviews/${id}/images`);
     xhr.withCredentials = true;
     xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable)
-        onProgress?.(Math.round((e.loaded / e.total) * 100));
+      if (e.lengthComputable) onBytes(Math.min(e.loaded, file.size));
     };
     xhr.onload = () => {
       let data;
       try {
         data = JSON.parse(xhr.responseText);
       } catch {}
-      xhr.status >= 200 && xhr.status < 300
-        ? resolve(data)
-        : reject(new Error(data?.error || "Upload failed."));
+      if (xhr.status >= 200 && xhr.status < 300) return resolve(data || []);
+      const message =
+        data?.error ||
+        (xhr.status === 413
+          ? "The image is larger than the server accepts."
+          : `Upload failed (${xhr.status}).`);
+      reject(new Error(`${file.name}: ${message}`));
     };
     xhr.onerror = () =>
-      reject(new Error("Upload failed. Check your connection."));
+      reject(new Error(`${file.name}: upload failed. Check your connection.`));
     xhr.send(form);
   });
+}
+
+/**
+ * Uploads images one request per file. A single multi-file request could exceed the
+ * proxy's body limit (e.g. four 27 MB photos > 100 MB) and made the API buffer every file
+ * in memory at once. `onFileUploaded(file)` fires after each success so a caller can drop
+ * it from its queue; if a later file fails, the earlier ones are not uploaded twice.
+ */
+export async function uploadImages(
+  id,
+  files,
+  { onProgress, onFileUploaded } = {},
+) {
+  const total = files.reduce((sum, file) => sum + file.size, 0) || 1;
+  let done = 0;
+  const saved = [];
+  for (const file of files) {
+    saved.push(
+      ...(await uploadOne(id, file, (bytes) =>
+        onProgress?.(Math.round(((done + bytes) / total) * 100)),
+      )),
+    );
+    done += file.size;
+    onFileUploaded?.(file);
+  }
+  return saved;
 }

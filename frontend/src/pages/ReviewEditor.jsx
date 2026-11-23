@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import {
   Link,
   useLocation,
@@ -25,8 +25,12 @@ import { api, uploadImages } from "../api.js";
 import { FieldError, Message, useLoad } from "../components.jsx";
 import { validateReview } from "../validation.js";
 import { categoryOptions } from "./Admin.jsx";
-function RichEditor({ value, onChange, placeholder }) {
+// Rendered as a <div>, not a <label>: a label forwards every click inside it to its first
+// labelable descendant — here the "Heading" toolbar button — so clicking into the text
+// area used to turn the current paragraph into an <h2>.
+function RichEditor({ label, value, onChange, placeholder }) {
   const ref = useRef(null);
+  const labelId = useId();
   useEffect(() => {
     if (ref.current && ref.current.innerHTML !== value)
       ref.current.innerHTML = value || "";
@@ -37,54 +41,70 @@ function RichEditor({ value, onChange, placeholder }) {
     onChange(ref.current?.innerHTML || "");
   }
   return (
-    <div className="rich-editor">
-      <div className="rich-toolbar">
-        <button
-          type="button"
-          title="Heading"
-          onClick={() => command("formatBlock", "h2")}
+    <div className="rich-field">
+      <span className="rich-field-label" id={labelId}>
+        {label}
+      </span>
+      <div className="rich-editor">
+        <div
+          className="rich-toolbar"
+          role="toolbar"
+          aria-label={`${label} formatting`}
         >
-          <Heading2 size={17} />
-        </button>
-        <button type="button" title="Bold" onClick={() => command("bold")}>
-          <Bold size={17} />
-        </button>
-        <button type="button" title="Italic" onClick={() => command("italic")}>
-          <Italic size={17} />
-        </button>
-        <button
-          type="button"
-          title="Bullet list"
-          onClick={() => command("insertUnorderedList")}
-        >
-          <List size={17} />
-        </button>
-        <button
-          type="button"
-          title="Numbered list"
-          onClick={() => command("insertOrderedList")}
-        >
-          <ListOrdered size={17} />
-        </button>
-        <button
-          type="button"
-          title="Link"
-          onClick={() => {
-            const url = prompt("Link URL (https://...)");
-            if (url && /^https?:\/\//.test(url)) command("createLink", url);
-          }}
-        >
-          <Link2 size={17} />
-        </button>
+          <button
+            type="button"
+            title="Heading"
+            onClick={() => command("formatBlock", "h2")}
+          >
+            <Heading2 size={17} />
+          </button>
+          <button type="button" title="Bold" onClick={() => command("bold")}>
+            <Bold size={17} />
+          </button>
+          <button
+            type="button"
+            title="Italic"
+            onClick={() => command("italic")}
+          >
+            <Italic size={17} />
+          </button>
+          <button
+            type="button"
+            title="Bullet list"
+            onClick={() => command("insertUnorderedList")}
+          >
+            <List size={17} />
+          </button>
+          <button
+            type="button"
+            title="Numbered list"
+            onClick={() => command("insertOrderedList")}
+          >
+            <ListOrdered size={17} />
+          </button>
+          <button
+            type="button"
+            title="Link"
+            onClick={() => {
+              const url = prompt("Link URL (https://...)");
+              if (url && /^https?:\/\//.test(url)) command("createLink", url);
+            }}
+          >
+            <Link2 size={17} />
+          </button>
+        </div>
+        <div
+          ref={ref}
+          className="rich-area"
+          contentEditable
+          role="textbox"
+          aria-multiline="true"
+          aria-labelledby={labelId}
+          suppressContentEditableWarning
+          data-placeholder={placeholder || "Write your thoughts here..."}
+          onInput={(e) => onChange(e.currentTarget.innerHTML)}
+        />
       </div>
-      <div
-        ref={ref}
-        className="rich-area"
-        contentEditable
-        suppressContentEditableWarning
-        data-placeholder={placeholder || "Write your thoughts here..."}
-        onInput={(e) => onChange(e.currentTarget.innerHTML)}
-      />
     </div>
   );
 }
@@ -260,10 +280,12 @@ export function ReviewEditor({ maxUploadSizeMb = 15 }) {
         method: id ? "PATCH" : "POST",
         body: JSON.stringify({ ...form, status }),
       });
-      if (files.length) {
-        await uploadImages(result.id, files, setUploadProgress);
-        setFiles([]);
-      }
+      if (files.length)
+        await uploadImages(result.id, files, {
+          onProgress: setUploadProgress,
+          onFileUploaded: (file) =>
+            setFiles((queue) => queue.filter((queued) => queued !== file)),
+        });
       setForm((f) => ({ ...f, status }));
       setSuccess(
         status === "PUBLISHED"
@@ -287,8 +309,17 @@ export function ReviewEditor({ maxUploadSizeMb = 15 }) {
           },
         });
       else {
-        setError(e.message);
+        setError(
+          result
+            ? `Review saved, but image upload failed: ${e.message}`
+            : e.message,
+        );
         window.scrollTo(0, 0);
+        // Show images that were uploaded before the failure.
+        if (result)
+          api(`/reviews/${result.id}`)
+            .then((updated) => setImages(updated.images))
+            .catch(() => {});
       }
     } finally {
       setSaving(false);
@@ -717,21 +748,18 @@ export function ReviewEditor({ maxUploadSizeMb = 15 }) {
                   </div>
                 </div>
                 <div className="section-editors">
-                  <label>
-                    Full review
-                    <RichEditor
-                      value={form.body}
-                      onChange={(v) => field("body", v)}
-                    />
-                  </label>
+                  <RichEditor
+                    label="Full review"
+                    value={form.body}
+                    onChange={(v) => field("body", v)}
+                  />
                   {template.sections.map((x) => (
-                    <label key={x.key}>
-                      {x.label}
-                      <RichEditor
-                        value={sectionValue(x.key)}
-                        onChange={(v) => section(x.key, v)}
-                      />
-                    </label>
+                    <RichEditor
+                      key={x.key}
+                      label={x.label}
+                      value={sectionValue(x.key)}
+                      onChange={(v) => section(x.key, v)}
+                    />
                   ))}
                 </div>
               </div>

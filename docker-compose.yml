@@ -1,3 +1,9 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -12,15 +18,26 @@ services:
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-reviews} -d ${POSTGRES_DB:-reviews}"]
       interval: 5s
+      timeout: 5s
       retries: 20
+      start_period: 10s
+    logging: *logging
+
   backend:
     build: ./backend
     restart: unless-stopped
+    init: true
     env_file: .env
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-reviews}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-reviews}
+      DATABASE_URL: ""
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-reviews}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:-reviews}
       UPLOAD_DIR: /app/uploads
       BACKEND_PORT: 4000
+      NODE_ENV: production
       TZ: ${APP_TIMEZONE:-Asia/Tbilisi}
     volumes:
       - review-uploads:/app/uploads
@@ -29,13 +46,36 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${BACKEND_PORT:-4000}:4000"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    security_opt:
+      - no-new-privileges:${DOCKER_NO_NEW_PRIVILEGES:-false}
+    logging: *logging
+
   frontend:
     build: ./frontend
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
-      - "${FRONTEND_PORT:-3000}:80"
+      # FRONTEND_BIND=127.0.0.1 keeps the site private to this machine. The default 0.0.0.0
+      # matches the original deployment, where a reverse proxy on another host connects.
+      - "${FRONTEND_BIND:-0.0.0.0}:${FRONTEND_PORT:-3000}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:${DOCKER_NO_NEW_PRIVILEGES:-false}
+    logging: *logging
+
 volumes:
   review-db-data:
   review-uploads:

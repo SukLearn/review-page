@@ -1,5 +1,5 @@
 import { pool } from "../db/pool.js";
-import { assert, cleanText, httpError, slugify, uuid } from "../utils.js";
+import { assert, cleanText, slugify, uuid } from "../utils.js";
 export async function listCategories() {
   const { rows } =
     await pool.query(`SELECT c.*, (SELECT count(*)::int FROM categories x WHERE x.parent_id=c.id) AS subcategory_count,
@@ -50,24 +50,21 @@ export async function updateCategory(id, input) {
   if (current.is_root)
     assert(parentId === null, "Root categories cannot be moved.");
   else assert(uuid(parentId), "Choose a parent category.");
-  try {
-    const { rows } = await pool.query(
-      "UPDATE categories SET name=$1,slug=$2,description=$3,parent_id=$4 WHERE id=$5 RETURNING *",
-      [
-        name,
-        slugify(name),
-        input.description === undefined
-          ? current.description
-          : cleanText(input.description, 600),
-        parentId,
-        id,
-      ],
-    );
-    return rows[0];
-  } catch (e) {
-    if (e.code === "P0001") throw httpError(400, e.message);
-    throw e;
-  }
+  // Tree rules (same root, no cycles) are enforced by the category_tree_guard trigger;
+  // its P0001 errors become 400 responses in the central error handler.
+  const { rows } = await pool.query(
+    "UPDATE categories SET name=$1,slug=$2,description=$3,parent_id=$4 WHERE id=$5 RETURNING *",
+    [
+      name,
+      slugify(name),
+      input.description === undefined
+        ? current.description
+        : cleanText(input.description, 600),
+      parentId,
+      id,
+    ],
+  );
+  return rows[0];
 }
 export async function deleteCategory(id) {
   assert(uuid(id), "Invalid category ID.");

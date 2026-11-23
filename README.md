@@ -4,7 +4,7 @@ Fieldnotes is a personal review CMS for products, brands, restaurants, and food.
 
 ## Quick start with Docker
 
-1. Copy `.env.example` to `.env` and replace `POSTGRES_PASSWORD`, `SESSION_SECRET`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD`. Use a long random session secret and an admin password of at least 12 characters.
+1. Copy `.env.example` to `.env` and replace `POSTGRES_PASSWORD`, `SESSION_SECRET`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD`. Use a long random session secret and an admin password of at least 12 characters. `FRONTEND_BIND=127.0.0.1` keeps the site private to this machine; use `0.0.0.0` when a reverse proxy on another host connects to it.
 2. Start the three services:
 
    ```sh
@@ -25,7 +25,9 @@ Fieldnotes is a personal review CMS for products, brands, restaurants, and food.
 
 5. Open `http://localhost:3000` (or the configured `FRONTEND_PORT`). Sign in through **Admin**.
 
-The backend automatically applies pending SQL migrations on startup. The frontend Nginx service serves React and proxies `/api` and `/uploads` to Express. PostgreSQL and uploads use named persistent volumes. The backend port is bound to localhost by default; publish only the frontend through your reverse proxy and configure HTTPS there. `SESSION_SECRET` should remain stable across restarts.
+The backend waits for PostgreSQL, applies pending SQL migrations, and then starts as the unprivileged `node` user. Each service has a health check, and the frontend starts once the API is healthy. The frontend Nginx service serves React (gzip, long-lived caching of hashed assets, security headers) and proxies `/api` and `/uploads` to Express, re-resolving the API container's address so it survives API restarts. PostgreSQL and uploads use named persistent volumes. The backend port is bound to localhost; publish only the frontend through your reverse proxy and configure HTTPS there (set `TRUST_PROXY=2` in that case). `SESSION_SECRET` should remain stable across restarts.
+
+Stop with `docker compose down` (data stays in the volumes; never add `-v` unless you mean to delete it). On snap-packaged Docker, prefix commands with `sudo` unless your user is in the `docker` group.
 
 ## Create content
 
@@ -54,7 +56,10 @@ frontend/
   src/styles.css        responsive dark theme
   nginx.conf            SPA and API proxy
 docker-compose.yml     frontend, backend, PostgreSQL, persistent volumes
+docker-compose.dev.yml publishes PostgreSQL on 127.0.0.1 for host-mode development
 .env.example           configuration template
+logic.md               technical reference: how the system works
+updated.md             record of the local migration and later changes
 ```
 
 ## Database and template design
@@ -73,18 +78,24 @@ To add another review type, add its database `root_type` and `review_type` enum 
 | --- | --- | --- |
 | Session | `GET /api/session`, `POST /api/login`, `POST /api/logout` | Login/logout as appropriate |
 | Categories | `GET /api/categories`, `GET /api/categories/:id`, `POST /api/categories`, `PATCH/DELETE /api/categories/:id` | Reads public; writes admin |
-| Reviews | `GET /api/reviews`, `GET /api/reviews/:id-or-slug`, `POST /api/reviews`, `PATCH/DELETE /api/reviews/:id`, `POST /api/reviews/:id/duplicate` | Public reads published only; admin can read drafts/write |
-| Images | `POST /api/reviews/:id/images`, `PATCH /api/reviews/:id/images/order`, `PATCH /api/reviews/:id/images/cover`, `DELETE /api/images/:id` | Admin |
+| Reviews | `GET /api/reviews`, `GET /api/reviews/:id-or-slug`, `POST /api/reviews`, `PATCH/DELETE /api/reviews/:id`, `POST /api/reviews/:id/duplicate`, `POST /api/reviews/:id/archive` | Public reads published only (without private notes); admin can read drafts/write |
+| Images | `POST /api/reviews/:id/images`, `PATCH /api/reviews/:id/images/order`, `PATCH /api/reviews/:id/images/cover`, `PATCH /api/reviews/:id/images/logo` (brand reviews), `DELETE /api/images/:id` | Admin |
 | Tags and search | `GET /api/tags`, `POST /api/tags`, `DELETE /api/tags/:id`, `GET /api/search?q=` | Public reads; admin writes |
 | Dashboard | `GET /api/admin/stats`, `GET /api/admin/images` | Admin |
 | Settings | `GET /api/settings`, `PATCH /api/admin/settings`, `PATCH /api/admin/password` | Public read; admin writes |
 | Templates | `GET /api/templates` | Public |
 
-Passwords are bcrypt hashed. Sessions are stored in PostgreSQL with HTTP only, same site cookies. Write requests check the request origin, and protected routes require a session. Queries are parameterized. Uploaded files use UUID names under `/uploads/reviews/{review-id}/`; raw user filenames are metadata only. The backend never serves stack traces to API clients. Set `MAX_UPLOAD_SIZE_MB` to adjust the per file upload cap.
+Passwords are bcrypt hashed; changing the password signs out every other session. Sessions are stored in PostgreSQL with HTTP only, same site cookies. Write requests check the request origin, and protected routes require a session. Queries are parameterized. Uploaded files use UUID names under `/uploads/reviews/{review-id}/`; raw user filenames are metadata only. The backend never serves stack traces to API clients. Set `MAX_UPLOAD_SIZE_MB` to adjust the per file upload cap.
 
 ## Local development
 
-Use PostgreSQL 16 or newer. Create a local database, then set `DATABASE_URL` to `postgres://user:password@localhost:5432/reviews` in your local environment. The `.env.example` URL uses the Docker hostname `postgres`; for host based development, change it to `localhost`. In two terminals:
+Use Node 22 and PostgreSQL 16 or newer. The backend reads the repository-root `.env` (or `backend/.env`), so `DATABASE_URL` there must point at a reachable server, for example `postgres://reviews:<url-encoded-password>@localhost:5432/reviews`. To use the Compose database, publish it on the loopback interface with the dev overlay:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres
+```
+
+Then, in two terminals:
 
 ```sh
 cd backend
@@ -101,11 +112,26 @@ npm install
 npm run dev
 ```
 
-Vite runs on port 3000 and proxies API and upload requests to port 4000. `npm run build` in `frontend` creates the production assets.
+Vite runs on port 3000 and proxies API and upload requests to port 4000. If the Docker stack already uses those ports, run the API with `BACKEND_PORT=4100 npm run dev` and Vite with `VITE_PORT=3100 API_PROXY_TARGET=http://localhost:4100 npm run dev`. Host-mode uploads are stored in `backend/uploads`, not in the Docker volume. `npm run build` in `frontend` creates the production assets.
+
+## Security
+
+The API runs as an unprivileged user and connects to PostgreSQL with the least-privilege `APP_DB_USER` role; the superuser and admin passwords are removed from its environment. Uploads must be genuine JPEG, PNG, or WebP (magic bytes, declared type and decoder must agree; all other image decoders are disabled), are re-encoded to WebP (which strips EXIF/GPS and anything hidden in the file), stored under random names, and served with a sandboxing CSP. Images of unpublished reviews are only served to the signed-in administrator. State-changing requests are checked with `Origin` and Fetch Metadata (`Sec-Fetch-Site`), sign-in and password changes are throttled after failed attempts, and API responses are never cached.
+
+Security events (sign-ins, failures, rate limiting, CSRF and upload rejections, password changes) are logged as one JSON line each:
+
+```sh
+docker compose logs backend | grep '"type":"security"'
+```
 
 ## Tests and backups
 
-`cd frontend && npm test` checks client validation. `cd backend && npm test` runs backend unit tests. To run database integration tests, create a **separate** PostgreSQL database whose name ends in `_test`, then set `TEST_DATABASE_URL` and run `npm test`. The integration suite applies migrations, tests nested categories, prohibited moves, review draft and publication, empty section removal, settings, rating constraints, image rejection, auth, and deletion. The suite refuses a database without the `_test` suffix.
+`cd frontend && npm test` checks client validation and date formatting. `cd backend && npm test` runs backend unit tests. To run database integration tests, create a **separate** PostgreSQL database whose name ends in `_test`, then set `TEST_DATABASE_URL` and run `npm test`. With Docker:
+
+```sh
+docker compose exec postgres createdb -U reviews reviews_test     # once
+docker compose exec backend sh -c 'TEST_DATABASE_URL="postgres://$PGUSER:$(node -e "process.stdout.write(encodeURIComponent(process.env.PGPASSWORD))")@postgres:5432/reviews_test" npm test'
+``` The integration suite applies migrations, tests nested categories, prohibited moves, review draft and publication, empty section removal, settings, rating constraints, image rejection, auth, and deletion. The suite refuses a database without the `_test` suffix.
 
 Back up both the PostgreSQL volume and the uploads volume together. A SQL dump alone does not include images. For Docker, use `docker compose exec postgres pg_dump -U reviews reviews > reviews.sql`, and archive the `review-uploads` volume through your preferred volume backup tool. Restore both to matching points in time.
 
@@ -113,12 +139,18 @@ Back up both the PostgreSQL volume and the uploads volume together. A SQL dump a
 
 | Variable | Meaning |
 | --- | --- |
-| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Docker PostgreSQL credentials |
-| `DATABASE_URL` | PostgreSQL connection URL for host development; Compose overrides its host |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Docker PostgreSQL credentials; Compose passes them to the API as `PG*` variables, so special characters need no escaping |
+| `DATABASE_URL` | PostgreSQL URL for host-mode tools only (percent-encode special characters); ignored inside Docker |
 | `BACKEND_PORT`, `FRONTEND_PORT` | Host ports, default 4000 and 3000 |
-| `UPLOAD_DIR` | Backend upload filesystem path |
-| `MAX_UPLOAD_SIZE_MB` | Maximum size of one image, default 15 |
-| `SESSION_SECRET` | Long random signing secret |
+| `FRONTEND_BIND` | Interface the site is published on: `127.0.0.1` (this machine) or `0.0.0.0` (network, the default) |
+| `TRUST_PROXY` | Proxy hops in front of the API: `1` (bundled Nginx, default) or `2` (an extra TLS reverse proxy) |
+| `UPLOAD_DIR` | Host-mode upload folder, relative to `backend/`; Docker always uses its volume |
+| `MAX_UPLOAD_SIZE_MB` | Maximum size of one image, default 15 (1–100) |
+| `SESSION_SECRET` | Long random signing secret (at least 32 characters in production) |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Credentials used by `npm run admin` |
 | `APP_TIMEZONE` | Deployment timezone, default `Asia/Tbilisi` |
-| `NODE_ENV` | Set to `production` for Docker deployment |
+| `DOCKER_NO_NEW_PRIVILEGES` | `true` enables the Docker `no-new-privileges` flag; keep `false` on snap-packaged Docker, where it blocks every exec |
+| `POSTGRES_HOST_PORT` | Loopback port used by `docker-compose.dev.yml`, default 5432 |
+| `PG_POOL_MAX` | API connection pool size, default 10 |
+| `APP_DB_USER`, `APP_DB_PASSWORD` | Least-privilege database role the API runs as (rows only: no DDL, file or program access); created at start-up. Leave `APP_DB_USER` empty to run as the owner |
+| `NODE_ENV` | Set to `production` by `docker-compose.yml`; leave unset for host development |

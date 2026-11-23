@@ -1,6 +1,7 @@
 import bcrypt from "bcryptjs";
-import { pool } from "../db/pool.js";
-import { assert, httpError } from "../utils.js";
+import { config } from "../config.js";
+import { pool, transaction } from "../db/pool.js";
+import { assert, httpError, stripControlChars } from "../utils.js";
 
 const fields = {
   siteName: ["site_name", 80, "Site name"],
@@ -21,17 +22,14 @@ export async function getSettings() {
   );
   return {
     ...rows[0],
-    maxUploadSizeMb: Math.min(
-      Math.max(Number(process.env.MAX_UPLOAD_SIZE_MB) || 15, 1),
-      100,
-    ),
+    maxUploadSizeMb: config.maxUploadSizeMb,
   };
 }
 
 export async function updateSettings(input) {
   const values = Object.entries(fields).map(([key, [, max, label]]) => {
     assert(typeof input[key] === "string", `${label} is required.`);
-    const value = input[key].trim();
+    const value = stripControlChars(input[key]).trim();
     assert(value, `${label} is required.`);
     assert(value.length <= max, `${label} must be ${max} characters or fewer.`);
     return value;
@@ -46,7 +44,16 @@ export async function updateSettings(input) {
   return getSettings();
 }
 
-export async function changePassword(userId, currentPassword, newPassword) {
+/**
+ * Changes the administrator password and signs out every other session of that user
+ * (e.g. a forgotten browser elsewhere). `keepSessionId` is the caller's own session.
+ */
+export async function changePassword(
+  userId,
+  currentPassword,
+  newPassword,
+  keepSessionId = null,
+) {
   assert(
     typeof currentPassword === "string" && currentPassword,
     "Enter your current password.",
@@ -65,8 +72,17 @@ export async function changePassword(userId, currentPassword, newPassword) {
   ).rows[0];
   if (!user || !(await bcrypt.compare(currentPassword, user.password_hash)))
     throw httpError(400, "Current password is incorrect.");
-  await pool.query("UPDATE users SET password_hash=$1 WHERE id=$2", [
-    await bcrypt.hash(newPassword, 12),
-    userId,
-  ]);
+  const hash = await bcrypt.hash(newPassword, 12);
+  return transaction(async (client) => {
+    await client.query("UPDATE users SET password_hash=$1 WHERE id=$2", [
+      hash,
+      userId,
+    ]);
+    // "session" is the connect-pg-simple store table (created on first start-up).
+    const { rowCount } = await client.query(
+      `DELETE FROM "session" WHERE sess->>'userId'=$1 AND sid IS DISTINCT FROM $2`,
+      [userId, keepSessionId],
+    );
+    return rowCount; // other sessions signed out
+  });
 }

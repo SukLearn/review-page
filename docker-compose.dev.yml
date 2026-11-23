@@ -1,0 +1,10 @@
+# Optional overlay for host-mode development (`npm run dev` in backend/ and frontend/).
+# Publishes the Compose PostgreSQL on this machine's loopback interface only:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres
+#
+# Then point DATABASE_URL in .env at localhost:${POSTGRES_HOST_PORT:-5432}.
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"

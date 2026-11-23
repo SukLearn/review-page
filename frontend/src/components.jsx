@@ -12,6 +12,7 @@ import {
   LayoutDashboard,
 } from "lucide-react";
 import { api } from "./api.js";
+import { formatDate } from "./format.js";
 export const types = {
   PRODUCT: {
     label: "Product Reviews",
@@ -42,14 +43,7 @@ export const types = {
     symbol: "✿",
   },
 };
-export const date = (v) =>
-  v
-    ? new Date(v).toLocaleDateString("en-US", {
-        month: "short",
-        day: "numeric",
-        year: "numeric",
-      })
-    : "";
+export const date = (value) => formatDate(value);
 export function Score({ value, large = false }) {
   return value === null || value === undefined ? (
     <span className="score score-empty">Unrated</span>
@@ -288,6 +282,15 @@ export function useLoad(path, deps = []) {
     };
   }, [path, ...deps]);
   return state;
+}
+/** Returns `value` once it has stopped changing for `delay` ms (e.g. search-as-you-type). */
+export function useDebouncedValue(value, delay = 300) {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delay);
+    return () => clearTimeout(timer);
+  }, [value, delay]);
+  return debounced;
 }
 export function Message({ error, success }) {
   return error ? (

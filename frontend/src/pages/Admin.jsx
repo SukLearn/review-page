@@ -27,6 +27,7 @@ import {
   Score,
   date,
   types,
+  useDebouncedValue,
   useLoad,
 } from "../components.jsx";
 const nav = [
@@ -275,9 +276,11 @@ export function ReviewsAdmin() {
   const [refresh, setRefresh] = useState(0),
     [status, setStatus] = useState(""),
     [search, setSearch] = useState(""),
+    // One request after typing pauses, instead of one per keystroke.
+    query = useDebouncedValue(search.trim()),
     state = useLoad(
-      `/reviews?admin=1&limit=100&status=${status}&q=${encodeURIComponent(search)}&sort=updated`,
-      [refresh, status, search],
+      `/reviews?admin=1&limit=100&status=${status}&q=${encodeURIComponent(query)}&sort=updated`,
+      [refresh, status, query],
     );
   async function action(method, path, question) {
     if (question && !confirm(question)) return;

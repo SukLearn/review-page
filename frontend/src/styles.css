@@ -2163,8 +2163,18 @@ h3 {
   border: 0;
   color: #b3bebb;
 }
-.section-editors > label {
+.section-editors > label,
+.section-editors > .rich-field {
   margin-bottom: 25px;
+}
+/* Same look as `.editor-card label`; rich-text fields are not <label>s (see RichEditor). */
+.rich-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: #dfe7e0;
+  font-size: 0.78rem;
+  font-weight: 700;
 }
 .rich-editor {
   border: 1px solid #3d4846;

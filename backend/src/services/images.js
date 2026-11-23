@@ -2,14 +2,95 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import sharp from "sharp";
+import { config } from "../config.js";
 import { pool, transaction } from "../db/pool.js";
-import { assert, httpError, uuid } from "../utils.js";
-const root = path.resolve(process.env.UPLOAD_DIR || "uploads");
+import { assert, httpError, safeFileName, uuid } from "../utils.js";
+const root = config.uploadRoot;
 const allowed = new Map([
   ["jpeg", "image/jpeg"],
   ["png", "image/png"],
   ["webp", "image/webp"],
 ]);
+// libvips can also decode SVG (librsvg), TIFF, GIF, HEIF, PDF… from a buffer. Uploads are
+// only ever JPEG/PNG/WebP, so every other decoder is disabled for the whole process: a
+// crafted SVG/TIFF can no longer reach a vulnerable parser, even via the metadata probe.
+sharp.block({ operation: ["VipsForeignLoad"] });
+sharp.unblock({
+  operation: [
+    "VipsForeignLoadJpegBuffer",
+    "VipsForeignLoadPngBuffer",
+    "VipsForeignLoadWebpBuffer",
+  ],
+});
+const PNG_SIGNATURE = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+]);
+/** File format from its leading "magic" bytes, independent of name and declared type. */
+export function sniffImageFormat(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff)
+    return "jpeg";
+  if (buffer.subarray(0, 8).equals(PNG_SIGNATURE)) return "png";
+  if (
+    buffer.toString("latin1", 0, 4) === "RIFF" &&
+    buffer.toString("latin1", 8, 12) === "WEBP"
+  )
+    return "webp";
+  return null;
+}
+// Decompression-bomb guard, applied to every decode (not only the metadata probe).
+const sharpInput = { failOn: "error", limitInputPixels: 100_000_000 };
+const fitInside = (size) => ({
+  width: size,
+  height: size,
+  fit: "inside",
+  withoutEnlargement: true,
+});
+
+/**
+ * Validates one upload and renders the full-size and thumbnail WebP variants. The magic
+ * bytes, the declared MIME type and the decoder's verdict must all agree. Re-encoding
+ * (content disarm) drops everything that is not pixels: EXIF/GPS, comments, text chunks,
+ * trailing data and any script/HTML/PHP hidden in them.
+ */
+async function renderImage(file) {
+  const sniffed = sniffImageFormat(file.buffer);
+  assert(
+    sniffed && file.mimetype === allowed.get(sniffed),
+    "Only genuine JPEG, PNG, and WebP images are accepted.",
+  );
+  const meta = await sharp(file.buffer, sharpInput)
+    .metadata()
+    .catch(() => null);
+  assert(
+    meta?.format === sniffed,
+    "Only genuine JPEG, PNG, and WebP images are accepted.",
+  );
+  // Both variants are encoded concurrently on libvips' thread pool (~15% faster than
+  // sequentially, byte-identical output). EXIF/metadata is not copied to the output.
+  // Decoder failures (truncated or corrupt data, pixel limit) are client errors, not 500s.
+  const [full, thumbnail] = await Promise.all([
+    sharp(file.buffer, sharpInput)
+      .rotate()
+      .resize(fitInside(2400))
+      .webp({ quality: 84 })
+      .toBuffer({ resolveWithObject: true }),
+    sharp(file.buffer, sharpInput)
+      .rotate()
+      .resize(fitInside(560))
+      .webp({ quality: 76 })
+      .toBuffer(),
+  ]).catch((error) => {
+    throw httpError(
+      400,
+      /pixel limit/i.test(error.message)
+        ? "The image dimensions are too large."
+        : "The image is corrupt or incomplete and could not be processed.",
+    );
+  });
+  return { full: full.data, info: full.info, thumbnail };
+}
+
 export async function storeImages(reviewId, files) {
   assert(uuid(reviewId), "Invalid review ID.");
   assert(files?.length, "Choose at least one image.");
@@ -23,65 +104,41 @@ export async function storeImages(reviewId, files) {
   const createdPaths = [];
   try {
     for (const file of files) {
-      const meta = await sharp(file.buffer, {
-        failOn: "error",
-        limitInputPixels: 100000000,
-      })
-        .metadata()
-        .catch(() => null);
-      assert(
-        meta &&
-          allowed.has(meta.format) &&
-          file.mimetype === allowed.get(meta.format),
-        "Only genuine JPEG, PNG, and WebP images are accepted.",
-      );
+      const { full, info, thumbnail } = await renderImage(file);
       const id = crypto.randomUUID(),
         filename = `${id}.webp`,
         thumb = `${id}-thumb.webp`;
-      const full = await sharp(file.buffer)
-        .rotate()
-        .resize({
-          width: 2400,
-          height: 2400,
-          fit: "inside",
-          withoutEnlargement: true,
-        })
-        .webp({ quality: 84 })
-        .toBuffer();
-      const small = await sharp(file.buffer)
-        .rotate()
-        .resize({
-          width: 560,
-          height: 560,
-          fit: "inside",
-          withoutEnlargement: true,
-        })
-        .webp({ quality: 76 })
-        .toBuffer();
       const fullPath = path.join(dir, filename),
         thumbnailPath = path.join(dir, thumb);
       createdPaths.push(fullPath, thumbnailPath);
-      await fs.writeFile(fullPath, full);
-      await fs.writeFile(thumbnailPath, small);
+      await Promise.all([
+        fs.writeFile(fullPath, full),
+        fs.writeFile(thumbnailPath, thumbnail),
+      ]);
       saved.push({
         id,
         filename,
         thumb,
-        original: file.originalname.slice(0, 200),
+        original: safeFileName(file.originalname),
         size: full.length,
-        width: (await sharp(full).metadata()).width,
-        height: (await sharp(full).metadata()).height,
+        width: info.width,
+        height: info.height,
       });
     }
     await transaction(async (client) => {
-      const count = Number(
-        (
-          await client.query(
-            "SELECT count(*) FROM review_images WHERE review_id=$1",
-            [reviewId],
-          )
-        ).rows[0].count,
+      // Lock the review row so concurrent uploads to the same review are serialized;
+      // otherwise both could see "no images yet" and both try to insert the cover.
+      const locked = await client.query(
+        "SELECT 1 FROM reviews WHERE id=$1 FOR UPDATE",
+        [reviewId],
       );
+      assert(locked.rowCount, "Review not found.", 404);
+      const { count, has_cover } = (
+        await client.query(
+          "SELECT count(*)::int AS count, coalesce(bool_or(is_cover),false) AS has_cover FROM review_images WHERE review_id=$1",
+          [reviewId],
+        )
+      ).rows[0];
       for (let i = 0; i < saved.length; i++) {
         const x = saved[i];
         await client.query(
@@ -97,7 +154,7 @@ export async function storeImages(reviewId, files) {
             x.width,
             x.height,
             count + i,
-            count + i === 0,
+            !has_cover && i === 0,
           ],
         );
       }
